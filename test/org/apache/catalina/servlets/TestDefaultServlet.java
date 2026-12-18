@@ -593,6 +593,83 @@ public class TestDefaultServlet extends TomcatBaseTest {
         tomcat.stop();
     }
 
+    private static final String GLOBAL_XSLT_MARKER = "GLOBAL-XSLT-APPLIED";
+
+    /*
+     * A globalXsltFile located in the conf directory of CATALINA_BASE is used
+     * to render directory listings.
+     */
+    @Test
+    public void testGlobalXsltFileInConf() throws Exception {
+        doTestGlobalXsltFile("conf", "listing.xsl", true);
+    }
+
+    /*
+     * A globalXsltFile located in a sibling directory of conf whose name
+     * starts with "conf" is outside of the conf directory and must not be
+     * used.
+     */
+    @Test
+    public void testGlobalXsltFileOutsideConfSiblingPrefix() throws Exception {
+        doTestGlobalXsltFile("conf-evil", "../conf-evil/listing.xsl", false);
+    }
+
+    private void doTestGlobalXsltFile(String xsltDirName, String globalXsltFile,
+            boolean expectApplied) throws Exception {
+        File catalinaBase = getTemporaryDirectory();
+
+        // CATALINA_BASE/conf always exists in a real installation
+        File confDir = new File(catalinaBase, "conf");
+        if (!confDir.isDirectory()) {
+            Assert.assertTrue(confDir.mkdirs());
+        }
+
+        File xsltDir = new File(catalinaBase, xsltDirName);
+        if (!xsltDir.isDirectory()) {
+            Assert.assertTrue(xsltDir.mkdirs());
+        }
+        File xslt = new File(xsltDir, "listing.xsl");
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(xslt), "UTF-8")) {
+            w.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+                    "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"" +
+                    " version=\"1.0\">" +
+                    "<xsl:output method=\"html\" encoding=\"UTF-8\"/>" +
+                    "<xsl:template match=\"/\">" +
+                    "<html><body>" + GLOBAL_XSLT_MARKER + "</body></html>" +
+                    "</xsl:template>" +
+                    "</xsl:stylesheet>");
+        }
+
+        File appDir = new File(catalinaBase, "xsltApp");
+        Assert.assertTrue(appDir.mkdirs());
+        File file = new File(appDir, "file.txt");
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(file), "UTF-8")) {
+            w.write("content");
+        }
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctx = tomcat.addContext("", appDir.getAbsolutePath());
+
+        Wrapper defaultServlet = Tomcat.addServlet(ctx, "default",
+                DefaultServlet.class.getName());
+        defaultServlet.addInitParameter("listings", "true");
+        defaultServlet.addInitParameter("globalXsltFile", globalXsltFile);
+        ctx.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+
+        String body = res.toString();
+        Assert.assertTrue(body, body.contains(GLOBAL_XSLT_MARKER) == expectApplied);
+        if (!expectApplied) {
+            // The default HTML listing is used instead
+            Assert.assertTrue(body, body.contains("file.txt"));
+        }
+    }
+
     public static int getUrl(String path, ByteChunk out,
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
