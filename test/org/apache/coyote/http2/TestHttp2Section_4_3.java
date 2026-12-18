@@ -318,4 +318,43 @@ public class TestHttp2Section_4_3 extends Http2TestBase {
         Assert.assertTrue(output.getTrace(), output.getTrace().startsWith(
                 "0-Goaway-[1]-[" + Http2Error.COMPRESSION_ERROR.getCode() + "]-["));
     }
+
+
+    @Test
+    public void testHeaderLargerThanDefaultReadBuffer() throws Exception {
+        // HTTP2 upgrade
+        http2Connect();
+
+        // A single header field larger than the default (1024 byte) header
+        // read buffer. Before the fix the parser could not make progress and
+        // looped indefinitely.
+        StringBuilder largeValue = new StringBuilder();
+        for (int i = 0; i < 4000; i++) {
+            largeValue.append((char) ('a' + (i % 26)));
+        }
+        List<Header> headers = new ArrayList<>();
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+        headers.add(new Header("x-large", largeValue.toString()));
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(8192);
+        buildGetRequest(frameHeader, headersPayload, null, headers, 3);
+        Assert.assertTrue(headersPayload.limit() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
+        writeFrame(frameHeader, headersPayload);
+
+        // headers, body
+        parser.readFrame(true);
+        parser.readFrame(true);
+        Assert.assertEquals(getSimpleResponseTrace(3), output.getTrace());
+        output.clearTrace();
+
+        // The connection must still be usable for a following request
+        sendSimpleGetRequest(5);
+        parser.readFrame(true);
+        parser.readFrame(true);
+        Assert.assertEquals(getSimpleResponseTrace(5), output.getTrace());
+    }
 }
