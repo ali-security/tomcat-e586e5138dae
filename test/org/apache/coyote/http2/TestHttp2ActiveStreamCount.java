@@ -55,7 +55,7 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null);
 
         // Client sends HEADERS with the end of stream flag set
-        handler.headersStart(3);
+        openStream(handler, 3);
         handler.receiveEndOfStream(3);
         Stream stream = handler.getStream(3, true);
         // Stream is half closed (remote) so it is still active
@@ -94,11 +94,11 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null);
 
         // Request headers without the end of stream flag
-        handler.headersStart(3);
+        openStream(handler, 3);
         Assert.assertEquals(1, handler.activeRemoteStreamCount.get());
 
         // Trailer fields with the end of stream flag
-        handler.headersStart(3);
+        openStream(handler, 3);
         Assert.assertEquals("Stream added to the active stream count more than once",
                 1, handler.activeRemoteStreamCount.get());
         handler.receiveEndOfStream(3);
@@ -128,7 +128,7 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         Assert.assertEquals(0, handler.activeRemoteStreamCount.get());
 
         // HEADERS frame opens the stream
-        handler.headersStart(3);
+        openStream(handler, 3);
         Assert.assertEquals("Stream created by a PRIORITY frame not added to the active stream count",
                 1, handler.activeRemoteStreamCount.get());
         handler.receiveEndOfStream(3);
@@ -207,8 +207,19 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         enableTesterHttp2(1);
         Http2UpgradeHandler handler = startAndConnect(1);
 
-        // Stream 3. The request body is not sent so the stream remains active.
-        sendSimplePostRequest(3, null, false);
+        // Stream 3. The end of stream flag is not set so, once the (empty)
+        // response has been sent, the stream is half-closed (local) and remains
+        // active. Waiting for the complete response means the application has
+        // finished with the stream before the server resets it, so the outcome
+        // does not depend on how far the request has progressed when the reset
+        // arrives.
+        byte[] headersFrameHeader3 = new byte[9];
+        ByteBuffer headersPayload3 = ByteBuffer.allocate(128);
+        buildEmptyGetRequest(headersFrameHeader3, headersPayload3, null, 3);
+        // End of headers only (no end of stream)
+        headersFrameHeader3[4] = 0x04;
+        writeFrame(headersFrameHeader3, headersPayload3);
+        readFramesUntil("3-EndOfStream\n", "3-RST-");
         awaitActiveStreamCount(handler, 1);
 
         // A zero increment WINDOW_UPDATE is a stream error
@@ -324,6 +335,33 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         }
         Assert.assertTrue(trace, trace.contains(expected));
         output.clearTrace();
+    }
+
+
+    /*
+     * A stream must not be added to the count of active streams until the
+     * complete header block has been received (CVE-2020-13943). Receiving only
+     * the start of the headers must not count the stream as active.
+     */
+    @Test
+    public void testHeadersStartDoesNotAddStreamToActiveCount() throws Exception {
+        Http2UpgradeHandler handler = new Http2UpgradeHandler(null, null);
+
+        handler.headersStart(3);
+        Assert.assertEquals("Stream counted as active before the end of headers",
+                0, handler.activeRemoteStreamCount.get());
+    }
+
+
+    /*
+     * Simulates the receipt of a complete header block for a new stream. Since
+     * CVE-2020-13943 the stream is only counted as active once the end of the
+     * headers has been received (in headersEnd(), which requires a fully
+     * initialised connection) so the unit tests above count it explicitly.
+     */
+    private static void openStream(Http2UpgradeHandler handler, int streamId) throws Exception {
+        handler.headersStart(streamId);
+        handler.getStream(streamId, true).incrementActiveRemoteStreamCount();
     }
 
 
