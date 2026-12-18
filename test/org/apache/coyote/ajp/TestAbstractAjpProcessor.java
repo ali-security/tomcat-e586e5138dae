@@ -25,6 +25,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
@@ -598,6 +599,171 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
 
         ajpClient.disconnect();
     }
+
+    /*
+     * A request that fails before the request body has been read must not wait
+     * for the request body before the end of the response is sent (the
+     * connection is closed after an error so there is no need to swallow the
+     * body).
+     */
+    @Test
+    public void testErrorWithUnsentRequestBody() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Assert.assertTrue(tomcat.getConnector().setProperty("requiredSecret", "RIGHTSECRET"));
+        // Limit the time spent waiting for a request body that is never sent
+        Assert.assertTrue(tomcat.getConnector().setProperty("connectionTimeout", "10000"));
+        tomcat.start();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "helloWorld", new HelloWorldServlet());
+        ctx.addServletMappingDecoded("/", "helloWorld");
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        validateCpong(ajpClient.cping());
+
+        ajpClient.setMethod("POST");
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        // A request body is announced but it is never sent
+        forwardMessage.addHeader(0xA008, "10");
+        // The wrong secret fails the request before the body is read
+        forwardMessage.addAttribute(0x0C, "WRONGSECRET");
+        forwardMessage.end();
+
+        long start = System.currentTimeMillis();
+        TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage, null);
+        validateResponseHeaders(responseHeaders, 403, "403");
+        validateResponseEnd(readUntilEndMessage(ajpClient), false);
+        long duration = System.currentTimeMillis() - start;
+
+        // The response must not have waited for the connection timeout
+        Assert.assertTrue("Response took [" + duration + "] ms", duration < 5000);
+
+        ajpClient.disconnect();
+    }
+
+    /*
+     * When a request is rejected before the request body is read, the body packet that the proxy has already sent must
+     * not be processed as the start of a new AJP request.
+     */
+    @Test
+    public void testUnreadBodyPacketAfterRejectedRequest() throws Exception {
+        // The request is rejected because of the invalid port in the host header
+        doTestUnreadBodyPacketAfterRejectedRequest(-1, "localhost:x80", 400, "400");
+    }
+
+    /*
+     * As above but the request is rejected while the headers are processed, before the Content-Length header has been
+     * read, so the body packet is not swallowed.
+     */
+    @Test
+    public void testUnreadBodyPacketAfterRejectedRequestHeaderCount() throws Exception {
+        doTestUnreadBodyPacketAfterRejectedRequest(1, "localhost", 500, "500");
+    }
+
+    private void doTestUnreadBodyPacketAfterRejectedRequest(int maxHeaderCount, String host, int expectedStatus,
+            String expectedMessage) throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+        if (maxHeaderCount > 0) {
+            Assert.assertTrue(tomcat.getConnector().setProperty(
+                    "maxHeaderCount", Integer.toString(maxHeaderCount)));
+        }
+        // Limit the time spent waiting for a response if the connection is not closed
+        Assert.assertTrue(tomcat.getConnector().setProperty("connectionTimeout", "10000"));
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        RecordingServlet servlet = new RecordingServlet();
+        Tomcat.addServlet(ctx, "recording", servlet);
+        ctx.addServletMappingDecoded("/", "recording");
+
+        tomcat.start();
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        /*
+         * Build the body of the first body packet so that, if it is read as the next AJP message, it is a valid forward
+         * request for /injected. The two byte chunk length (514 = 0x0202) is read as the message type (FORWARD_REQUEST)
+         * and the method (GET) and the data that follows is read as the remainder of the forward request.
+         */
+        int bodyLength = 514;
+        ajpClient.setMethod("GET");
+        ajpClient.setUri("/injected");
+        TesterAjpMessage injectedMessage = ajpClient.createForwardMessage();
+        injectedMessage.end();
+        byte[] injectedBuffer = injectedMessage.getBuffer();
+        // Skip the 4 byte header, the message type and the method
+        int injectedLength = injectedMessage.getLen() - 6;
+        Assert.assertTrue(injectedLength <= bodyLength);
+        byte[] body = new byte[bodyLength];
+        System.arraycopy(injectedBuffer, 6, body, 0, injectedLength);
+
+        ajpClient.setMethod("POST");
+        ajpClient.setUri("/rejected");
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        forwardMessage.addHeader("Host", host);
+        forwardMessage.addHeader("Content-Length", Integer.toString(bodyLength));
+        forwardMessage.end();
+
+        TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage, ajpClient.createBodyMessage(body));
+        validateResponseHeaders(responseHeaders, expectedStatus, expectedMessage);
+        // End of response. The connection is not to be re-used.
+        validateResponseEnd(readUntilEndMessage(ajpClient), false);
+
+        // The connection should now be closed without any further messages
+        try {
+            ajpClient.readMessage();
+            Assert.fail("Unexpected message received. The connection should have been closed");
+        } catch (IOException expected) {
+            // Expected
+        }
+
+        Assert.assertFalse("The unread body packet was processed as a request: " + servlet.getUris(),
+                servlet.getUris().contains("/injected"));
+
+        ajpClient.disconnect();
+    }
+
+
+    /*
+     * Reads response messages, skipping any response body chunks, until the
+     * end of response message is read.
+     */
+    private TesterAjpMessage readUntilEndMessage(SimpleAjpClient ajpClient) throws IOException {
+        TesterAjpMessage message = ajpClient.readMessage();
+        while (message.getLen() > 0 && message.getBuffer()[4] == 0x03) {
+            message = ajpClient.readMessage();
+        }
+        return message;
+    }
+
+
+    private static final class RecordingServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final List<String> uris = new CopyOnWriteArrayList<>();
+
+        @Override
+        protected void service(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            uris.add(req.getRequestURI());
+            resp.setContentType("text/plain");
+            resp.getWriter().print("OK");
+        }
+
+        List<String> getUris() {
+            return uris;
+        }
+    }
+
 
     @Test
     public void testKeepAlive() throws Exception {
