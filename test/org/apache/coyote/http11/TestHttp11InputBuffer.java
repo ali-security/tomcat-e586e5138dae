@@ -718,6 +718,38 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
 
     @Test
+    public void testInvalidRequestTarget() {
+
+        String[] request = new String[1];
+        request[0] = "GET /te{st HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.getResponseLine().contains("400"));
+    }
+
+
+    @Test
+    public void testInvalidHttpProtocol() {
+
+        String[] request = new String[1];
+        request[0] = "GET /test HTTP/1.1x" + SimpleHttpClient.CRLF +
+                "Host: localhost" + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.getResponseLine().contains("400"));
+    }
+
+
+    @Test
     public void testInvalidHttp09MethodHead() {
 
         String[] request = new String[1];
