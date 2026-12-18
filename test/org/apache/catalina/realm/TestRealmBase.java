@@ -938,4 +938,95 @@ public class TestRealmBase {
         Assert.assertFalse(mapRealm.hasResourcePermission(
                 request, response, constraints, null));
     }
+
+
+    @Test
+    public void testOverlappingConstraints() throws Exception {
+        // Deny access to levels 1 & 3
+        SecurityConstraint outerConstraint = new SecurityConstraint();
+        SecurityCollection outerCollection = new SecurityCollection();
+        outerCollection.addPattern("/level1/level2/level3/*");
+        outerCollection.addPattern("/level1/*");
+        outerConstraint.addCollection(outerCollection);
+        // Empty auth -> deny
+        outerConstraint.setAuthConstraint(true);
+
+        // Allow access to level 2
+        SecurityConstraint innerConstraint = new SecurityConstraint();
+        SecurityCollection innerCollection = new SecurityCollection();
+        innerCollection.addPattern("/level1/level2/*");
+        innerConstraint.addCollection(innerCollection);
+        // No auth -> allow
+
+        TesterMapRealm mapRealm = new TesterMapRealm();
+
+        // Set up the mock request and response
+        TesterRequest request = new TesterRequest("/level1/index.jsp");
+        Response response = new TesterResponse();
+        Context context = request.getContext();
+        request.getMappingData().context = context;
+
+        // Add the constraints to the context
+        context.addConstraint(outerConstraint);
+        context.addConstraint(innerConstraint);
+
+        // Level 1 should be blocked
+        SecurityConstraint[] constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
+
+        // Level 2 should be blocked
+        request = new TesterRequest("/level1/level2/index.jsp");
+        constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertTrue(mapRealm.hasResourcePermission(request, response, constraints, null));
+
+        // Level 3 should be blocked
+        request = new TesterRequest("/level1/level2/level3/index.jsp");
+        constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
+    }
+
+
+    @Test
+    public void testOverlappingConstraintsWithCatchAll() throws Exception {
+        // Deny access to everything and, explicitly, to level 3. The longer
+        // pattern is listed before the catch-all pattern in the collection.
+        SecurityConstraint outerConstraint = new SecurityConstraint();
+        SecurityCollection outerCollection = new SecurityCollection();
+        outerCollection.addPattern("/level1/level2/level3/*");
+        outerCollection.addPattern("/*");
+        outerConstraint.addCollection(outerCollection);
+        // Empty auth -> deny
+        outerConstraint.setAuthConstraint(true);
+
+        // Allow access to level 2
+        SecurityConstraint innerConstraint = new SecurityConstraint();
+        SecurityCollection innerCollection = new SecurityCollection();
+        innerCollection.addPattern("/level1/level2/*");
+        innerConstraint.addCollection(innerCollection);
+        // No auth -> allow
+
+        TesterMapRealm mapRealm = new TesterMapRealm();
+
+        TesterRequest request = new TesterRequest("/level1/level2/index.jsp");
+        Response response = new TesterResponse();
+        Context context = request.getContext();
+        request.getMappingData().context = context;
+
+        context.addConstraint(outerConstraint);
+        context.addConstraint(innerConstraint);
+
+        // Level 2 should be allowed
+        SecurityConstraint[] constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertTrue(mapRealm.hasResourcePermission(request, response, constraints, null));
+
+        // Level 3 should be blocked
+        request = new TesterRequest("/level1/level2/level3/index.jsp");
+        constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
+
+        // Level 3 directory itself should be blocked
+        request = new TesterRequest("/level1/level2/level3");
+        constraints = mapRealm.findSecurityConstraints(request, context);
+        Assert.assertFalse(mapRealm.hasResourcePermission(request, response, constraints, null));
+    }
 }
