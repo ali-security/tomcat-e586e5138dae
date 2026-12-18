@@ -168,6 +168,54 @@ public class TestDefaultServletPut extends TomcatBaseTest {
     }
 
 
+    /*
+     * CVE-2017-12617: a PUT to a path with a trailing '/' must not create a
+     * file with the name minus the trailing '/' (e.g. a JSP that would then
+     * be executed by the JSP servlet).
+     */
+    @Test
+    public void testPutTrailingSlashDoesNotCreateFile() throws Exception {
+        // Configure a web app with a read/write default servlet
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", tempDocBase.getAbsolutePath());
+
+        Wrapper w = Tomcat.addServlet(ctxt, "default", DefaultServlet.class.getName());
+        w.addInitParameter("readonly", "false");
+        ctxt.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        // Disable caching
+        ctxt.getResources().setCachingAllowed(false);
+
+        File dir = new File(tempDocBase, "dir");
+        Assert.assertTrue(dir.mkdirs() || dir.isDirectory());
+
+        String body = "<% out.println(\"pwned\"); %>";
+        String bodyLen = Integer.toString(body.length());
+
+        String[] paths = new String[] { "/evil.jsp/", "/dir/evil.jsp/" };
+        for (String path : paths) {
+            PutClient putClient = new PutClient(getPort());
+            putClient.setRequest(new String[] {
+                    "PUT " + path + " HTTP/1.1" + CRLF +
+                    "Host: localhost:" + getPort() + CRLF +
+                    "Content-Length: " + bodyLen + CRLF +
+                    "Connection: close" + CRLF +
+                    CRLF +
+                    body
+            });
+            putClient.connect();
+            putClient.processRequest(false);
+            Assert.assertTrue(putClient.getResponseLine(), putClient.isResponse409());
+            putClient.disconnect();
+        }
+
+        Assert.assertFalse(new File(tempDocBase, "evil.jsp").exists());
+        Assert.assertFalse(new File(dir, "evil.jsp").exists());
+    }
+
+
     @Override
     public void tearDown() throws Exception {
         try {
@@ -182,6 +230,7 @@ public class TestDefaultServletPut extends TomcatBaseTest {
 
         private static final String CREATED_201 = "HTTP/1.1 201";
         private static final String NO_CONTENT_204 = "HTTP/1.1 204";
+        private static final String CONFLICT_409 = "HTTP/1.1 409";
 
         PutClient(int port) {
             setPort(port);
@@ -195,6 +244,11 @@ public class TestDefaultServletPut extends TomcatBaseTest {
 
         public boolean isResponse204() {
             return responseLineStartsWith(NO_CONTENT_204);
+        }
+
+
+        public boolean isResponse409() {
+            return responseLineStartsWith(CONFLICT_409);
         }
 
 
