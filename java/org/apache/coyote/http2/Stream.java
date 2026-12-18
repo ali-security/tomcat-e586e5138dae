@@ -259,6 +259,34 @@ public class Stream extends AbstractStream implements HeaderEmitter {
     }
 
 
+    /**
+     * Match the host name provided by the request with the SNI host name used
+     * for the TLS handshake if required. There is no fall-back to a host header
+     * so a request without an <code>:authority</code> pseudo header is checked
+     * as if the default host name was requested. Every request must provide
+     * an authority, either an <code>:authority</code> pseudo header or a
+     * <code>host</code> header.
+     *
+     * @throws ConnectionException if neither an <code>:authority</code> pseudo
+     *                             header nor a <code>host</code> header is
+     *                             present or if the host names do not use the
+     *                             same SSLHostConfig
+     */
+    void checkSni() throws ConnectionException {
+        String serverName = coyoteRequest.serverName().getString();
+        if (serverName == null && coyoteRequest.getMimeHeaders().getValue("host") == null) {
+            throw new ConnectionException(sm.getString("stream.header.required",
+                    getConnectionId(), getIdentifier(), ":authority"),
+                    Http2Error.PROTOCOL_ERROR);
+        }
+        if (!handler.checkSni(serverName)) {
+            throw new ConnectionException(sm.getString("stream.host.sni", getConnectionId(),
+                    getIdentifier(), serverName, handler.getSniHostName()),
+                    Http2Error.PROTOCOL_ERROR);
+        }
+    }
+
+
     void writeHeaders() throws IOException {
         // TODO: Is 1k the optimal value?
         handler.writeHeaders(this, coyoteResponse, 1024);
