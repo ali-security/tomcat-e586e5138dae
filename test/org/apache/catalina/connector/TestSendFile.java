@@ -143,6 +143,46 @@ public class TestSendFile extends TomcatBaseTest{
     }
 
 
+    /*
+     * A request pipelined behind a sendfile request that is completed
+     * asynchronously by the poller (or equivalent) must be processed once the
+     * sendfile completes. If the pipelined request were lost, the response to
+     * the next request on the connection would be returned as the response to
+     * the lost pipelined request (CVE-2017-5647).
+     */
+    @Test
+    public void testPipelinedRequestsAfterSendfile() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        File file = setUpSendfileContext(tomcat, "-pipelined");
+        try {
+            tomcat.start();
+
+            try (Socket socket = new Socket("localhost", getPort())) {
+                socket.setSoTimeout(CLIENT_SO_TIMEOUT);
+                OutputStream os = socket.getOutputStream();
+                InputStream is = new BufferedInputStream(socket.getInputStream());
+
+                for (int i = 0; i < 3; i++) {
+                    // The sendfile request with a second request pipelined
+                    // behind it
+                    writeRequests(os, "/sendfile", "/id?id=pipelined-" + i);
+                    // Don't read straight away so the network buffers fill
+                    // and the sendfile can't complete on the processor thread
+                    Thread.sleep(CLIENT_READ_DELAY);
+                    // A further request sent while the sendfile is in progress
+                    writeRequests(os, "/id?id=next-" + i);
+
+                    readResponse(is, file.length());
+                    assertEquals("id=pipelined-" + i, readResponse(is, -1));
+                    assertEquals("id=next-" + i, readResponse(is, -1));
+                }
+            }
+        } finally {
+            file.delete();
+        }
+    }
+
+
     private File setUpSendfileContext(Tomcat tomcat, String suffix) throws IOException {
         Context root = tomcat.addContext("", TEMP_DIR);
 
