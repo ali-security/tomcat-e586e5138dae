@@ -16,12 +16,21 @@
  */
 package org.apache.catalina.servlets;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FilenameFilter;
 import java.io.IOException;
+import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -29,7 +38,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 
+import javax.servlet.ServletContext;
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import javax.servlet.http.HttpSession;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -43,6 +57,8 @@ import static org.apache.catalina.startup.SimpleHttpClient.CRLF;
 
 import org.apache.catalina.Context;
 import org.apache.catalina.Wrapper;
+import org.apache.catalina.session.FileStore;
+import org.apache.catalina.session.PersistentManager;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
@@ -667,6 +683,172 @@ public class TestDefaultServlet extends TomcatBaseTest {
         if (!expectApplied) {
             // The default HTML listing is used instead
             Assert.assertTrue(body, body.contains("file.txt"));
+        }
+    }
+
+    /*
+     * CVE-2025-24813. The temporary file used by a partial PUT must not have a
+     * name derived from the request path. Otherwise path-equivalent resources
+     * (e.g. /a/secret.txt and /a.secret.txt) share the same temporary file and
+     * the content uploaded to one resource is disclosed via the other.
+     */
+    @Test
+    public void testPartialPutTempFileNotShared() throws Exception {
+        File appDir = new File(getTemporaryDirectory(), "partialPutApp");
+        Assert.assertTrue(new File(appDir, "a").mkdirs());
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctx = tomcat.addContext("", appDir.getAbsolutePath());
+
+        Wrapper defaultServlet = Tomcat.addServlet(ctx, "default",
+                DefaultServlet.class.getName());
+        defaultServlet.addInitParameter("readonly", "false");
+        ctx.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        // Disable caching
+        ctx.getResources().setCachingAllowed(false);
+
+        // Sensitive content uploaded via partial PUT
+        byte[] secret = "SECRET".getBytes(StandardCharsets.ISO_8859_1);
+        int rc = doPartialPut("/a/secret.txt",
+                "bytes 0-" + (secret.length - 1) + "/" + secret.length, secret);
+        Assert.assertEquals(HttpServletResponse.SC_CREATED, rc);
+
+        // Partial PUT to a path equivalent resource that only provides the
+        // first byte of the content
+        rc = doPartialPut("/a.secret.txt", "bytes 0-0/" + secret.length,
+                "X".getBytes(StandardCharsets.ISO_8859_1));
+        Assert.assertEquals(HttpServletResponse.SC_CREATED, rc);
+
+        ByteChunk res = new ByteChunk();
+        rc = getUrl("http://localhost:" + getPort() + "/a.secret.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        String body = res.toString();
+        Assert.assertFalse(body, body.contains("ECRET"));
+
+        rc = getUrl("http://localhost:" + getPort() + "/a/secret.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        Assert.assertEquals("SECRET", res.toString());
+
+        assertNoPartialPutTempFiles(ctx, ".a.secret.txt");
+    }
+
+    /*
+     * CVE-2025-24813. A partial PUT must not place a file with a predictable,
+     * request path derived name in the work directory. Otherwise a partial PUT
+     * to /attack.session writes .attack.session to the default storage
+     * location of the FileStore and a request with the session ID .attack
+     * deserializes the uploaded content.
+     */
+    @Test
+    public void testPartialPutSessionInjection() throws Exception {
+        File appDir = new File(getTemporaryDirectory(), "partialPutSessionApp");
+        Assert.assertTrue(appDir.mkdirs());
+
+        Tomcat tomcat = getTomcatInstance();
+        Context ctx = tomcat.addContext("", appDir.getAbsolutePath());
+
+        // File based session persistence using the default storage location
+        PersistentManager manager = new PersistentManager();
+        manager.setStore(new FileStore());
+        ctx.setManager(manager);
+
+        Wrapper defaultServlet = Tomcat.addServlet(ctx, "default",
+                DefaultServlet.class.getName());
+        defaultServlet.addInitParameter("readonly", "false");
+        ctx.addServletMappingDecoded("/", "default");
+
+        Tomcat.addServlet(ctx, "session", new SessionAttributeServlet());
+        ctx.addServletMappingDecoded("/session", "session");
+
+        tomcat.start();
+
+        // Disable caching
+        ctx.getResources().setCachingAllowed(false);
+
+        // Serialized form of a valid session with ID .attack
+        long now = System.currentTimeMillis();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+            oos.writeObject(Long.valueOf(now));
+            oos.writeObject(Long.valueOf(now));
+            oos.writeObject(Integer.valueOf(1800));
+            oos.writeObject(Boolean.FALSE);
+            oos.writeObject(Boolean.TRUE);
+            oos.writeObject(Long.valueOf(now));
+            oos.writeObject(".attack");
+            oos.writeObject(Integer.valueOf(1));
+            oos.writeObject("injected");
+            oos.writeObject("yes");
+        }
+        byte[] payload = baos.toByteArray();
+
+        int rc = doPartialPut("/attack.session",
+                "bytes 0-" + (payload.length - 1) + "/" + payload.length, payload);
+        Assert.assertEquals(HttpServletResponse.SC_CREATED, rc);
+
+        Map<String,List<String>> reqHeaders = new HashMap<>();
+        reqHeaders.put("Cookie", Collections.singletonList("JSESSIONID=.attack"));
+        ByteChunk res = new ByteChunk();
+        rc = getUrl("http://localhost:" + getPort() + "/session", res, reqHeaders, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        Assert.assertEquals("null", res.toString());
+
+        assertNoPartialPutTempFiles(ctx, ".attack.session");
+    }
+
+    private int doPartialPut(String path, String contentRange, byte[] body)
+            throws IOException {
+        URL url = new URL("http://localhost:" + getPort() + path);
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        try {
+            connection.setUseCaches(false);
+            connection.setDoOutput(true);
+            connection.setRequestMethod("PUT");
+            connection.setRequestProperty("Content-Range", contentRange);
+            connection.setFixedLengthStreamingMode(body.length);
+            try (OutputStream os = connection.getOutputStream()) {
+                os.write(body);
+            }
+            return connection.getResponseCode();
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static void assertNoPartialPutTempFiles(Context ctx,
+            final String pathDerivedName) {
+        File tempDir = (File) ctx.getServletContext().getAttribute(ServletContext.TEMPDIR);
+        Assert.assertNotNull(tempDir);
+        Assert.assertFalse(new File(tempDir, pathDerivedName).exists());
+        String[] tempFiles = tempDir.list(new FilenameFilter() {
+            @Override
+            public boolean accept(File dir, String name) {
+                return name.equals(pathDerivedName) || name.startsWith("put-part-");
+            }
+        });
+        if (tempFiles != null) {
+            Assert.assertEquals(Arrays.toString(tempFiles), 0, tempFiles.length);
+        }
+    }
+
+    private static class SessionAttributeServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+            resp.setCharacterEncoding("ISO-8859-1");
+            HttpSession session = req.getSession(false);
+            if (session == null) {
+                resp.getWriter().print("null");
+            } else {
+                resp.getWriter().print(session.getAttribute("injected"));
+            }
         }
     }
 
