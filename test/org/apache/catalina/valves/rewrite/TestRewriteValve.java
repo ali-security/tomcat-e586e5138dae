@@ -16,12 +16,16 @@
  */
 package org.apache.catalina.valves.rewrite;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.servlets.DefaultServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
@@ -37,6 +41,8 @@ import org.apache.tomcat.util.buf.ByteChunk;
  * encoding. Use of any other encoding is likely to lead to test failures.
  */
 public class TestRewriteValve extends TomcatBaseTest {
+
+    private static final String TRAVERSAL_SECRET = "TOP-SECRET-CONTENT";
 
     @Test
     public void testNoRewrite() throws Exception {
@@ -135,12 +141,86 @@ public class TestRewriteValve extends TomcatBaseTest {
     }
 
     @Test
-    public void testQueryString() throws Exception {
+    public void testQueryStringTargetOnly() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?je=2", "/b/id=1", "/c/id=1", "je=2");
+    }
+
+    @Test
+    public void testQueryStringTargetOnlyQSA() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?je=2 [QSA]", "/b/id=1", "/c/id=1", "je=2");
+    }
+
+    @Test
+    public void testQueryStringTargetOnlyQS() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*) /c?$1", "/b/id=1", "/c", "id=1");
     }
 
     @Test
+    public void testQueryStringTargetOnlyQSAQS() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c?$1 [QSA]", "/b/id=1", "/c", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceOnly() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1", "/b/d?id=1", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceOnlyQSA() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1 [QSA]", "/b/d?id=1", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceAndTarget() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?id=1", "/b/d?je=2", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceAndTargetQSA() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?id=1 [QSA]", "/b/d?je=2", "/c/d", "id=1&je=2");
+    }
+
+    @Test
+    public void testQueryStringEncoded01() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /%1?", "/b?a=c", "/c", null);
+    }
+
+    @Test
+    public void testQueryStringEncoded02() throws Exception {
+        // The rewritten URL is handled in decoded form so the %nn sequences
+        // copied from the query string are literal characters. They are never
+        // decoded into dot segments.
+        doTestRewrite("RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /z/%1?",
+                "/b?a=%2e%2e%2fc%2faAbB", "/z/%252e%252e%252fc%252faAbB", null);
+    }
+
+    @Test
+    public void testQueryStringEncodedWebInf() throws Exception {
+        doTestQueryStringEncodedTraversal("WEB-INF", false);
+    }
+
+    @Test
+    public void testQueryStringEncodedMetaInf() throws Exception {
+        doTestQueryStringEncodedTraversal("META-INF", false);
+    }
+
+    @Test
+    public void testQueryStringEncodedWebInfPut() throws Exception {
+        doTestQueryStringEncodedTraversal("WEB-INF", true);
+    }
+
+    @Test
+    public void testQueryStringEncodedMetaInfPut() throws Exception {
+        doTestQueryStringEncodedTraversal("META-INF", true);
+    }
+
+    @Test
     public void testQueryStringRemove() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?", "/b/d?id=1", "/c/d", null);
+    }
+
+    @Test
+    public void testQueryStringRemoveInvalid() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*) /c/$1?", "/b/d?=1", "/c/d", null);
     }
 
@@ -470,7 +550,7 @@ public class TestRewriteValve extends TomcatBaseTest {
         // https://bz.apache.org/bugzilla/show_bug.cgi?id=60116
         doTestRewrite("RewriteCond %{QUERY_STRING} a=([a-z]*) [NC]\n"
                 + "RewriteRule .* - [E=X-Test:%1]",
-                    "/c?a=aAa", "/c", null, "aAa");
+                    "/c?a=aAa", "/c", "a=aAa", "aAa");
     }
 
 
@@ -510,20 +590,26 @@ public class TestRewriteValve extends TomcatBaseTest {
         Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
         ctx.addServletMappingDecoded("/a/%5A", "snoop");
         ctx.addServletMappingDecoded("/c/*", "snoop");
+        ctx.addServletMappingDecoded("/z/*", "snoop");
         Tomcat.addServlet(ctx, "default", new DefaultServlet());
         ctx.addServletMappingDecoded("/", "default");
 
         tomcat.start();
 
-        ByteChunk res = getUrl("http://localhost:" + getPort() + request);
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + request, res, null);
         res.setCharset(StandardCharsets.UTF_8);
 
+        // If there is an expected URI, the request should be successful
+        Assert.assertEquals(200, rc);
         String body = res.toString();
         RequestDescriptor requestDesc = SnoopResult.parse(body);
         String requestURI = requestDesc.getRequestInfo("REQUEST-URI");
         Assert.assertEquals(expectedURI, requestURI);
 
-        if (expectedQueryString != null) {
+        if (expectedQueryString == null) {
+            Assert.assertTrue(requestDesc.getParams().isEmpty());
+        } else {
             String queryString = requestDesc.getRequestInfo("REQUEST-QUERY-STRING");
             Assert.assertEquals(expectedQueryString, queryString);
         }
@@ -531,6 +617,64 @@ public class TestRewriteValve extends TomcatBaseTest {
         if (expectedAttributeValue != null) {
             String attributeValue = requestDesc.getAttribute("X-Test");
             Assert.assertEquals(expectedAttributeValue, attributeValue);
+        }
+    }
+
+
+    /*
+     * CVE-2025-55752. Encoded dot segments copied from the query string into
+     * the rewritten path must not be decoded after the rewritten path has been
+     * normalized, else they could be used to bypass the protection for
+     * /WEB-INF/ and /META-INF/ (and, if PUT is enabled, to upload files there).
+     */
+    private void doTestQueryStringEncodedTraversal(String protectedDir, boolean put)
+            throws Exception {
+
+        File docBase = new File(getTemporaryDirectory(), "rewrite-traversal");
+        File protectedBase = new File(docBase, protectedDir);
+        Assert.assertTrue(protectedBase.mkdirs());
+        addDeleteOnTearDown(docBase);
+        File secret = new File(protectedBase, "secret.txt");
+        try (OutputStream os = new FileOutputStream(secret)) {
+            os.write(TRAVERSAL_SECRET.getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", docBase.getAbsolutePath());
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration(
+                "RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /z/%1");
+
+        Wrapper w = Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        w.addInitParameter("readonly", "false");
+        ctx.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+
+        String base = "http://localhost:" + getPort();
+
+        // Sanity check - direct access is blocked
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl(base + "/" + protectedDir + "/secret.txt", res, null);
+        Assert.assertEquals(404, rc);
+
+        String[] dotSegments = new String[] { "%2e%2e%2f", "%2E%2E%2F", ".%2e/", "%2e./" };
+        for (String dotSegment : dotSegments) {
+            String target = "/b?a=" + dotSegment + protectedDir + "%2f";
+            res.recycle();
+            if (put) {
+                File upload = new File(protectedBase, "upload.txt");
+                methodUrl(base + target + "upload.txt", res, 30000, null, null, "PUT");
+                Assert.assertFalse(dotSegment, upload.exists());
+            } else {
+                rc = getUrl(base + target + "secret.txt", res, null);
+                Assert.assertEquals(dotSegment, 404, rc);
+                Assert.assertFalse(dotSegment, res.toString().contains(TRAVERSAL_SECRET));
+            }
         }
     }
 }
